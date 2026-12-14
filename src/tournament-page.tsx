@@ -1,11 +1,11 @@
 import * as Tabs from "@radix-ui/react-tabs";
 import { Check, Pin, Search } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import type { AgeGroup, Division, Event, NumberedRound, Pairing, Placement, Player } from "./published-tournament";
+import type { AgeGroup, Division, Event, NumberedRound, Pairing, Player } from "./published-tournament";
 import { combinedSwissPlacements } from "./public-tournament-schema.mjs";
 import {
-  ageOrder, defaultDivision, hasStandings, hasTable, matchesName, numberedRounds, orderDivisions, orderPairings,
-  pairedPlayerIds, recordsThrough, rosterDivisionLabels, type PlayerRecord,
+  ageGroupLabels as rosterAgeLabels, ageOrder, defaultDivision, hasStandings, hasTable, matchesName, numberedRounds, orderDivisions, orderPairings,
+  pairedPlayerIds, recordsThrough, rosterDivisionLabels, tournamentFormat, type PlayerRecord,
 } from "./tournament-view";
 
 type Preferences = {
@@ -26,19 +26,9 @@ const defaults: Preferences = {
 };
 
 const statusLabels = { ACTIVE: "Active", DROPPED: "Dropped", DISQUALIFIED: "Disqualified", UNKNOWN: "Unknown" };
-const rosterAgeLabels: Record<AgeGroup, string> = { MA: "Masters", SR: "Seniors", JR: "Juniors" };
-const gameLabels = { TCG: "Pokémon TCG", VGC: "Pokémon VGC", GO: "Pokémon GO" };
 const viewOfRound = (round: NumberedRound) => `round-${round.roundNumber}`;
 const collator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
 const byName = (a: Player, b: Player) => collator.compare(a.displayName, b.displayName) || collator.compare(a.eventCode ?? "", b.eventCode ?? "");
-
-function gameLabel({ gameType, eventType }: Event) {
-  if (gameType === "TCG") {
-    if (eventType === "LEAGUE_CUP") return "TCG Cup";
-    if (eventType === "LEAGUE_CHALLENGE") return "TCG Challenge";
-  }
-  return gameType && gameType !== "UNKNOWN" ? gameLabels[gameType] : undefined;
-}
 
 function roundTitle(round: NumberedRound, swissRounds?: number) {
   if (round.elimination) return round.label ?? `Round ${round.roundNumber}`;
@@ -319,28 +309,62 @@ function StandingsPlayer({ player }: { player: Player | undefined }) {
   </>;
 }
 
-function RankedStandingsTable({ title, hideCaption, placements, players, getRecord }: {
-  title: string; hideCaption?: boolean; placements: Placement[]; players: Map<string, Player>;
+type TiebreakRow = NonNullable<Division["finalTiebreaks"]>[number];
+
+function displayPercentage(value: number | undefined) {
+  return value === undefined ? "—" : `${value.toFixed(2)}%`;
+}
+
+function RankedStandingsTable({ title, hideCaption, placements, players, getRecord, tiebreaks }: {
+  title: string; hideCaption?: boolean; placements: { playerId: string; place: number | null }[]; players: Map<string, Player>;
   getRecord?: (playerId: string) => PlayerRecord | undefined;
+  tiebreaks?: Map<string, TiebreakRow>;
 }) {
-  return <table className="standings-table">
+  return <table className={tiebreaks ? "standings-table standings-with-tiebreaks" : "standings-table"}>
     <caption className={hideCaption ? "sr-only" : undefined}>{title}</caption>
     <thead><tr>
       <th className="standings-place" scope="col">Place</th>
       <th scope="col">Player</th>
       <th className="standings-record" scope="col" aria-label="Wins, losses, ties and match points">W–L–T (Pts)</th>
+      {tiebreaks && <>
+        <th className="standings-percentage" scope="col" aria-label="Opponents’ win percentage">Opp. win %</th>
+        <th className="standings-percentage" scope="col" aria-label="Opponents’ opponents’ win percentage">Opp. opp. win %</th>
+      </>}
     </tr></thead>
     <tbody>
-      {placements.toSorted((first, second) => first.place - second.place).map(({ place, playerId }) => {
+      {placements.map(({ place, playerId }) => {
         const player = players.get(playerId);
+        const metrics = tiebreaks?.get(playerId);
         return <tr key={playerId}>
-          <td className="standings-place">{place}</td>
+          <td className="standings-place">{place ?? "—"}</td>
           <td><StandingsPlayer player={player} /></td>
           <td className="standings-record"><MatchRecord record={player && getRecord?.(playerId)} /></td>
+          {tiebreaks && <>
+            <td className="standings-percentage">{displayPercentage(metrics?.opponentsWinPercentage)}</td>
+            <td className="standings-percentage">{displayPercentage(metrics?.opponentsOpponentsWinPercentage)}</td>
+          </>}
         </tr>;
       })}
     </tbody>
   </table>;
+}
+
+function ProvisionalStandingsView({ label, standings, players, rounds }: {
+  label: string; standings: NonNullable<Division["provisionalSwissStandings"]>;
+  players: Map<string, Player>; rounds: NumberedRound[];
+}) {
+  const { roundNumber, groups } = standings;
+  const getRecord = useMemo(() => recordsThrough(rounds, roundNumber), [rounds, roundNumber]);
+  return <section className="view-section">
+    <h2 className="view-title">{groups.length ? "Provisional Swiss standings" : "Swiss complete"}</h2>
+    {groups.length > 0 && <p className="small">{label} · Swiss complete ({roundNumber} of {roundNumber})</p>}
+    <p className="muted small">Official placements are pending in TOM.</p>
+    {groups.some(({ placements }) => placements.some(({ place }) => place === null)) &&
+      <p className="muted small">A dash means the exact place is uncertain.</p>}
+    {groups.toSorted((a, b) => ageOrder[a.ageGroup] - ageOrder[b.ageGroup]).map(({ ageGroup, placements }) =>
+      <RankedStandingsTable key={ageGroup} title={rosterAgeLabels[ageGroup]} hideCaption={label === rosterAgeLabels[ageGroup]}
+        placements={placements} players={players} getRecord={getRecord} />)}
+  </section>;
 }
 
 function StandingsView({ division, players, rounds }: {
@@ -350,6 +374,7 @@ function StandingsView({ division, players, rounds }: {
   const getRecord = useMemo(() => lastRoundNumber === undefined
     ? undefined : recordsThrough(rounds, lastRoundNumber), [rounds, lastRoundNumber]);
   const combined = combinedSwissPlacements(division, players);
+  const tiebreaks = useMemo(() => new Map(division.finalTiebreaks?.map((row) => [row.playerId, row])), [division.finalTiebreaks]);
   const swissTotal = division.schedule?.swissRounds;
   const getSwissRecord = useMemo(() => {
     if (!combined) return;
@@ -371,10 +396,14 @@ function StandingsView({ division, players, rounds }: {
 
   return <section className="view-section">
     <h2 className="view-title">Final standings</h2>
+    {groups.some(({ placements }) => placements.some(({ playerId }) => {
+      const row = tiebreaks.get(playerId);
+      return row?.opponentsWinPercentage === undefined || row.opponentsOpponentsWinPercentage === undefined;
+    })) && <p className="muted small">A dash means no verified TOM percentage is available.</p>}
     {groups.map(({ placements, age, index }) => <RankedStandingsTable key={index}
       title={age ? rosterAgeLabels[age] : groups.length > 1 ? `Ranking group ${index + 1}` : `${division.label} final standings`}
       hideCaption={groups.length === 1 && (!age || rosterAgeLabels[age] === division.label)}
-      placements={placements} players={players} getRecord={getRecord} />)}
+      placements={placements.toSorted((first, second) => first.place - second.place)} players={players} getRecord={getRecord} tiebreaks={tiebreaks} />)}
     {didNotFinish.length > 0 && <table className="standings-table">
       <caption>Did not finish (DNF)</caption>
       <thead><tr>
@@ -387,7 +416,8 @@ function StandingsView({ division, players, rounds }: {
           <td className="standings-record"><MatchRecord record={recordFor(playerId)} /></td>
         </tr>)}</tbody>
     </table>}
-    {combined && <RankedStandingsTable title="Combined Swiss standings" placements={combined} players={players} getRecord={getSwissRecord} />}
+    {combined && <RankedStandingsTable title="Combined Swiss standings" placements={combined.toSorted((first, second) => first.place - second.place)}
+      players={players} getRecord={getSwissRecord} />}
   </section>;
 }
 
@@ -407,15 +437,11 @@ export function TournamentPage({ event }: { event: Event }) {
   const view = preferences.view === "roster" || (preferences.view === "standings" && standings) || selectedRound
     ? preferences.view : defaultView;
   const round = rounds.find((item) => viewOfRound(item) === view);
-  const { swissRounds, topCut } = division?.schedule ?? {};
+  const { swissRounds, topCut: divisionCut } = division?.schedule ?? {};
+  const topCut = divisionCut ?? Object.values(division?.topCutByAgeGroup ?? {}).find((cut) => cut != null);
   const cutRound = round?.elimination && swissRounds !== undefined ? round.roundNumber - swissRounds : 0;
   const cutProgress = topCut && cutRound > 0 && cutRound <= topCut.rounds ? `Top Cut round ${cutRound} of ${topCut.rounds}` : undefined;
-  const format = [
-    gameLabel(event),
-    swissRounds ? `${swissRounds} Swiss ${swissRounds === 1 ? "round" : "rounds"}` : undefined,
-    topCut ? `Top ${topCut.players} (${topCut.rounds} ${topCut.rounds === 1 ? "round" : "rounds"})` : undefined,
-    event.structure === "SINGLE_ELIMINATION" ? "Single elimination" : undefined,
-  ].filter(Boolean);
+  const format = tournamentFormat(event, division?.schedule, division?.topCutByAgeGroup);
 
   function change(patch: Partial<Preferences>) {
     setPreferences((previous) => ({ ...previous, ...patch }));
@@ -446,7 +472,7 @@ export function TournamentPage({ event }: { event: Event }) {
   }, [division?.id, latest]);
 
   const contents = <Tabs.Root value={view} onValueChange={(next) => change({ view: next })}>
-    {format.length > 0 && <p className="tournament-format muted small">{format.join(" · ")}</p>}
+    {format && <p className="tournament-format muted small">{format}</p>}
     <Tabs.List className="round-tabs" aria-label="Roster, rounds and standings">
       <Tabs.Trigger value="roster">Roster</Tabs.Trigger>
       {rounds.map((item) => {
@@ -468,7 +494,11 @@ export function TournamentPage({ event }: { event: Event }) {
       <RoundView round={round} title={roundTitle(round, swissRounds)} cutProgress={cutProgress}
         rounds={rounds} division={division} players={players} preferences={preferences} change={change} onPin={togglePin} />
     </Tabs.Content>}
-    {standings && division && <Tabs.Content value="standings"><StandingsView division={division} players={players} rounds={rounds} /></Tabs.Content>}
+    {standings && division && <Tabs.Content value="standings">
+      {division.provisionalSwissStandings
+        ? <ProvisionalStandingsView label={division.label} standings={division.provisionalSwissStandings} players={players} rounds={rounds} />
+        : <StandingsView division={division} players={players} rounds={rounds} />}
+    </Tabs.Content>}
   </Tabs.Root>;
 
   return <>
